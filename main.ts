@@ -1,8 +1,9 @@
 // Fastest Top-10 Word Frequency Sprint (make.fun, program/v1, node22).
 //
-// Contract (from the kit's competition.yaml / RULES.txt, verified against examples/):
+// Contract (from the kit's competition.yaml / RULES.txt, verified against examples/ and grade-local):
 //   - Run as `node main.ts` at the repo root under Node.js 22 (type annotations stripped).
 //   - Each case: /input holds exactly one file `<id>.in`; write the answer to `/output/<id>.out`.
+//     The local `process` grader passes the dirs as MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR.
 //   - Input is ASCII, lowercase a-z words separated ONLY by space, tab, LF, CR. A word is a maximal
 //     run of a-z bytes. Count occurrences; output the 10 highest counts, one per line as
 //     "<word> <count>", count descending, ties broken by byte-lexicographic ascending word order
@@ -11,13 +12,13 @@
 //     counts can exceed 65535 (max 131074). All words are pure a-z, so a latin1 JS string compares
 //     by byte order under JS `<`/`>`, which is exactly the required tie-break.
 //
-// Output comparison mode is "lines": trailing per-line whitespace and trailing empty lines are
-// ignored and the last LF is optional, but we emit the canonical form with a trailing LF.
+// Performance: decode the whole file to a latin1 string once, scan it for a-z runs with charCodeAt
+// (cheaper per token than per-word Buffer slices across the short-word tests that dominate the
+// summed-CPU ranking), count in a Map, and keep the top 10 with an allocation-free running
+// selection (no Map-iterator pairs, parallel arrays, binary-searched insert).
 
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 
-// In the real sandbox the mounts are /input and /output; the local `process` driver passes them as
-// MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR instead, so honour those and fall back to the mount paths.
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
@@ -26,8 +27,8 @@ let name = names.find((f) => f.endsWith('.in'));
 if (name === undefined) name = names[0];
 const id = name.endsWith('.in') ? name.slice(0, -3) : name;
 
-const buf = readFileSync(`${INPUT_DIR}/${name}`);
-const n = buf.length;
+const str = readFileSync(`${INPUT_DIR}/${name}`).toString('latin1');
+const n = str.length;
 
 const A = 97; // 'a'
 const Z = 122; // 'z'
@@ -36,7 +37,7 @@ const counts = new Map<string, number>();
 
 let i = 0;
 while (i < n) {
-  let c = buf[i];
+  let c = str.charCodeAt(i);
   if (c < A || c > Z) {
     i++;
     continue;
@@ -44,39 +45,43 @@ while (i < n) {
   const start = i;
   i++;
   while (i < n) {
-    c = buf[i];
+    c = str.charCodeAt(i);
     if (c < A || c > Z) break;
     i++;
   }
-  const w = buf.toString('latin1', start, i);
+  const w = str.slice(start, i);
   const v = counts.get(w);
   counts.set(w, v === undefined ? 1 : v + 1);
 }
 
-// Partial top-10 selection. `top` is kept best-first; "better" = higher count, or equal count with a
-// byte-smaller word. For a-z-only strings JS string `<` equals byte-lexicographic order.
-const top: Array<[string, number]> = [];
-for (const entry of counts) {
-  const w = entry[0];
-  const c = entry[1];
-  const len = top.length;
-  if (len === 10) {
-    const worst = top[9];
-    if (c < worst[1] || (c === worst[1] && w > worst[0])) continue;
+// Running top-10, best-first, in parallel arrays. "better" = higher count, or equal count with a
+// byte-smaller word; for a-z-only strings JS string `<` equals byte-lexicographic order.
+const words = new Array<string>(10);
+const cnts = new Array<number>(10);
+let size = 0;
+
+counts.forEach((c, w) => {
+  if (size === 10) {
+    if (c < cnts[9] || (c === cnts[9] && w > words[9])) return;
   }
   let lo = 0;
-  let hi = len;
+  let hi = size;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    const m = top[mid];
-    if (c > m[1] || (c === m[1] && w < m[0])) hi = mid;
+    if (c > cnts[mid] || (c === cnts[mid] && w < words[mid])) hi = mid;
     else lo = mid + 1;
   }
-  top.splice(lo, 0, [w, c]);
-  if (top.length > 10) top.pop();
-}
+  const end = size < 10 ? size : 9;
+  for (let k = end; k > lo; k--) {
+    words[k] = words[k - 1];
+    cnts[k] = cnts[k - 1];
+  }
+  words[lo] = w;
+  cnts[lo] = c;
+  if (size < 10) size++;
+});
 
 let out = '';
-for (let k = 0; k < top.length; k++) out += `${top[k][0]} ${top[k][1]}\n`;
+for (let k = 0; k < size; k++) out += `${words[k]} ${cnts[k]}\n`;
 
 writeFileSync(`${OUTPUT_DIR}/${id}.out`, out);
